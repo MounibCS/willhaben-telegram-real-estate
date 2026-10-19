@@ -1,0 +1,54 @@
+{
+  "name": "willhaben-immo-watcher",
+  "description": "24/7 automated Willhaben apartment watcher with per-room split calculation, Gemini AI summaries, and Telegram notifications.",
+  "keywords": ["willhaben", "real-estate", "scraper", "telegram", "gemini", "botasaurus"],
+  "repository": "https://github.com/your-username/willhaben",
+  "stack": "heroku-24",
+  "buildpacks": [
+    {
+      "url": "https://github.com/heroku/heroku-buildpack-google-chrome"
+    },
+    {
+      "url": "heroku/python"
+    }
+  ],
+  "formation": {
+    "worker": {
+      "quantity": 1,
+      "size": "eco"
+    }
+  },
+  "env": {
+    "TELEGRAM_BOT_TOKEN": {
+      "description": "Your Telegram Bot API Token from @BotFather",
+      "required": false
+    },
+    "TELEGRAM_CHAT_ID": {
+      "description": "Your Telegram Chat or Channel ID to receive alerts",
+      "required": false
+    },
+    "GEMINI_API_KEY": {
+      "description": "Google AI Studio API Key for listing summaries",
+      "required": false
+    },
+    "GEMINI_MODEL": {
+      "description": "Gemini model identifier",
+      "value": "gemini-3.5-flash-lite",
+      "required": false
+    },
+    "CHECK_INTERVAL_SECONDS": {
+      "description": "Interval between scrape cycles in seconds",
+      "value": "180",
+      "required": false
+    },
+    "INITIAL_BASELINE": {
+      "description": "If true, quietly indexes pre-existing listings on initial boot without spamming alerts",
+      "value": "true",
+      "required": false
+    },
+    "SEARCH_TARGETS_JSON": {
+      "description": "JSON array of custom search targets: [{'label': 'Name', 'url': 'https://...'}]",
+      "required": false
+    }
+  }
+}

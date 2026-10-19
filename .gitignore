@@ -1,0 +1,30 @@
+# Environment and secrets (CRITICAL: Never commit your API keys)
+.env
+*.env
+!.env.example
+
+# Local listings tracking
+seen_listings.json
+
+# Botasaurus profiles and outputs
+profiles/
+output/
+willhaben_immo_profile/
+
+# Python cache & compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# OS and IDE temporary files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

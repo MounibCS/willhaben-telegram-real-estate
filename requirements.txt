@@ -1,0 +1,4 @@
+botasaurus>=4.0.96
+botasaurus_driver>=4.0.92
+requests>=2.31.0
+python-dotenv>=1.0.1
