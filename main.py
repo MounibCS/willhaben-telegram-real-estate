@@ -11,6 +11,7 @@ import re
 import signal
 import logging
 import random
+import shutil
 import requests
 from datetime import datetime
 from dotenv import load_dotenv
@@ -54,7 +55,30 @@ TEST_DETAIL_ON_FIRST_RUN = os.environ.get(
     "TEST_DETAIL_ON_FIRST_RUN", "false" if IS_HEROKU else "true"
 ).lower() == "true"
 
-CHROME_PATH = os.environ.get("GOOGLE_CHROME_BIN") or os.environ.get("CHROME_PATH")
+
+def get_chrome_executable():
+    """
+    Locates Google Chrome binary across Windows, Mac, and Linux (including Heroku).
+    Supports heroku-buildpack-chrome-for-testing and custom GOOGLE_CHROME_BIN.
+    """
+    env_bin = os.environ.get("GOOGLE_CHROME_BIN") or os.environ.get("CHROME_PATH")
+    if env_bin and os.path.exists(env_bin):
+        return env_bin
+
+    # Standard path installed by heroku-buildpack-chrome-for-testing
+    heroku_cft_path = "/app/.chrome-for-testing/chrome-linux64/chrome"
+    if os.path.exists(heroku_cft_path):
+        return heroku_cft_path
+
+    # Standard Linux / dyno path in PATH
+    found = shutil.which("chrome") or shutil.which("google-chrome") or shutil.which("chromium")
+    if found:
+        return found
+
+    return env_bin or None
+
+
+CHROME_PATH = get_chrome_executable()
 HEADLESS_MODE = os.environ.get("HEADLESS", "true").lower() == "true"
 
 DEFAULT_SEARCH_TARGETS = [
@@ -923,6 +947,7 @@ if __name__ == "__main__":
     print(f"Environment       : {'Heroku Dyno' if IS_HEROKU else 'Local / Self-Hosted'}")
     print(f"Notification Mode : {mode_str}")
     print(f"AI Summary        : {ai_str}")
+    print(f"Chrome Executable : {CHROME_PATH or 'Auto-Detect'}")
     print(f"Categories Tracked: {len(targets)}")
     print(f"Seen Storage      : {storage_type}")
     print(f"Baseline Mode     : {'Enabled' if INITIAL_BASELINE else 'Disabled'}")
