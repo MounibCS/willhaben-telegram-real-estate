@@ -37,13 +37,27 @@
       "required": false
     },
     "CHECK_INTERVAL_SECONDS": {
-      "description": "Interval between scrape cycles in seconds",
-      "value": "180",
+      "description": "Interval between scrape cycles in seconds (recommended 180-240 with random jitter)",
+      "value": "210",
+      "required": false
+    },
+    "ENABLE_NIGHT_MODE": {
+      "description": "Slows check interval to 10-15m during night (00:00 - 06:30 CET) to conserve quota and avoid bans",
+      "value": "true",
       "required": false
     },
     "INITIAL_BASELINE": {
       "description": "If true, quietly indexes pre-existing listings on initial boot without spamming alerts",
       "value": "true",
+      "required": false
+    },
+    "MAX_SCRAPE_PER_CHECK": {
+      "description": "Max listings to process per category per cycle to prevent bursts (0 = unlimited)",
+      "value": "10",
+      "required": false
+    },
+    "REDIS_URL": {
+      "description": "Optional Redis connection URL to persist seen listings across daily Heroku dyno restarts",
       "required": false
     },
     "SEARCH_TARGETS_JSON": {

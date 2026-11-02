@@ -10,6 +10,7 @@ import html
 import re
 import signal
 import logging
+import random
 import requests
 from datetime import datetime
 from dotenv import load_dotenv
@@ -31,6 +32,20 @@ logger = logging.getLogger("willhaben_watcher")
 
 IS_HEROKU = bool(os.environ.get("DYNO"))
 SEEN_FILE = os.environ.get("SEEN_FILE_PATH", "seen_listings.json")
+MAX_SEEN_CACHE = int(os.environ.get("MAX_SEEN_CACHE", "2000"))
+
+# Persistent Remote Storage via Redis (Ideal for Heroku daily dyno restarts)
+REDIS_URL = os.environ.get("REDIS_URL")
+_redis_client = None
+if REDIS_URL:
+    try:
+        import redis
+        _redis_client = redis.from_url(REDIS_URL, decode_responses=True)
+        _redis_client.ping()
+        logger.info("✓ Connected to Redis for persistent seen listings storage across dyno restarts.")
+    except Exception as e:
+        logger.warning(f"Could not connect to Redis ({e}). Falling back to local file.")
+        _redis_client = None
 
 # On Heroku / Dyno, default baseline to true so daily restarts don't resend all listings
 DEFAULT_BASELINE = "true" if IS_HEROKU else "false"
@@ -233,21 +248,59 @@ def send_telegram_notification(message, status="info", max_retries=2):
     logger.error("✗ Failed to deliver Telegram notification after all retries.")
 
 
-def load_seen_ids():
+def load_seen_ids() -> set:
+    """
+    Loads previously seen listing IDs from Redis (if configured) or local JSON file.
+    """
+    seen = set()
+    # 1. Try remote Redis first (survives Heroku dyno restarts)
+    if _redis_client:
+        try:
+            redis_ids = _redis_client.smembers("seen_listings")
+            if redis_ids:
+                seen.update(redis_ids)
+                logger.info(f"Loaded {len(seen)} seen listing IDs from Redis.")
+                return seen
+        except Exception as e:
+            logger.warning(f"Error reading seen IDs from Redis: {e}")
+
+    # 2. Fallback to local JSON file
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return set(data)
+                seen.update(str(x) for x in data)
         except Exception as e:
             logger.warning(f"Error reading seen IDs file ({SEEN_FILE}): {e}")
-    return set()
+            
+    return seen
 
 
-def save_seen_ids(seen_ids):
+def save_seen_ids(seen_ids: set):
+    """
+    Persists seen listing IDs to Redis and local JSON, pruning old entries
+    to prevent memory/disk bloat.
+    """
+    # Prune seen_ids to the most recent MAX_SEEN_CACHE entries
+    trimmed_list = list(seen_ids)
+    if len(trimmed_list) > MAX_SEEN_CACHE:
+        trimmed_list = trimmed_list[-MAX_SEEN_CACHE:]
+        seen_ids.clear()
+        seen_ids.update(trimmed_list)
+
+    # 1. Save to Redis if configured
+    if _redis_client:
+        try:
+            pipe = _redis_client.pipeline()
+            pipe.sadd("seen_listings", *trimmed_list)
+            pipe.execute()
+        except Exception as e:
+            logger.warning(f"Error persisting seen IDs to Redis: {e}")
+
+    # 2. Always persist to local file as well
     try:
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(seen_ids), f, indent=2)
+            json.dump(trimmed_list, f, indent=2)
     except Exception as e:
         logger.error(f"Error saving seen IDs file ({SEEN_FILE}): {e}")
 
@@ -309,19 +362,28 @@ def extract_overview_links(driver: Driver):
     """)
 
 
+LAST_GEMINI_CALL_TIME = 0.0
+
 def get_gemini_summary(title: str, price: str, details_dict: dict, description: str) -> str:
     """
     Calls Google Gemini API to generate a concise, high-value English summary of the listing.
-    Includes model fallback if the primary model encounters a server error.
+    Includes rate-limit pacing (15 RPM guard), HTTP 429 exponential backoff, and model fallback.
     """
+    global LAST_GEMINI_CALL_TIME
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return ""
 
+    # Skip API call if description is virtually empty
+    desc_clean = (description or "").strip()
+    if len(desc_clean) < 25:
+        return ""
+
     primary_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     models_to_try = [primary_model]
-    if primary_model != "gemini-3.5-flash":
-        models_to_try.append("gemini-3.5-flash")
+    for fallback in ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-1.5-flash"]:
+        if fallback not in models_to_try:
+            models_to_try.append(fallback)
 
     contract = details_dict.get("contractLength") or details_dict.get("contractType") or "N/A"
     context_lines = [
@@ -334,7 +396,7 @@ def get_gemini_summary(title: str, price: str, details_dict: dict, description: 
         f"Available: {details_dict.get('availableFrom', 'N/A')}",
         f"Deposit: {details_dict.get('deposit', 'N/A')}",
         f"Outdoor Space: {details_dict.get('freeArea', 'None')}",
-        f"Description: {description[:1200]}"
+        f"Description: {desc_clean[:1200]}"
     ]
     prompt_context = "\n".join(context_lines)
 
@@ -348,32 +410,50 @@ def get_gemini_summary(title: str, price: str, details_dict: dict, description: 
         f"Listing Information:\n{prompt_context}"
     )
 
+    # Free Tier RPM Guard: Google Free Tier allows 15 RPM (1 request every 4 seconds).
+    # Enforce minimum 4.2 seconds elapsed since last Gemini call to prevent 429 bursts.
+    time_since_last = time.time() - LAST_GEMINI_CALL_TIME
+    if time_since_last < 4.2:
+        sleep_needed = 4.2 - time_since_last
+        time.sleep(sleep_needed)
+
     for model in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        try:
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 300
-                }
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 300
             }
-            res = requests.post(url, json=payload, timeout=15)
-            if res.status_code == 200:
-                data = res.json()
-                candidates = data.get("candidates", [])
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    if parts:
-                        return parts[0].get("text", "").strip()
-            elif res.status_code in [500, 503, 404]:
-                logger.warning(f"Gemini model '{model}' returned status {res.status_code}. Trying next fallback...")
-                continue
-            else:
-                logger.warning(f"Gemini API response ({res.status_code}): {res.text[:120]}")
+        }
+
+        # Allow 1 retry with exponential backoff if 429 is encountered
+        for attempt in range(2):
+            try:
+                LAST_GEMINI_CALL_TIME = time.time()
+                res = requests.post(url, json=payload, timeout=15)
+                if res.status_code == 200:
+                    data = res.json()
+                    candidates = data.get("candidates", [])
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        if parts:
+                            return parts[0].get("text", "").strip()
+                    return ""
+                elif res.status_code == 429:
+                    retry_wait = 9.0
+                    logger.warning(f"Gemini API 429 rate limit reached for '{model}'. Pausing {retry_wait}s before retry...")
+                    time.sleep(retry_wait)
+                    continue
+                elif res.status_code in [500, 503, 404]:
+                    logger.warning(f"Gemini model '{model}' returned status {res.status_code}. Trying next fallback...")
+                    break
+                else:
+                    logger.warning(f"Gemini API response ({res.status_code}): {res.text[:120]}")
+                    break
+            except Exception as e:
+                logger.warning(f"Gemini API request error with model '{model}': {e}")
                 break
-        except Exception as e:
-            logger.warning(f"Gemini API request error with model '{model}': {e}")
 
     return ""
 
@@ -630,7 +710,7 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
 
 
 # ====================================================================
-# Browser Runner Definition
+# Browser Runner Definition (Optimized for 512MB RAM Heroku Dynos)
 # ====================================================================
 
 @browser(
@@ -652,14 +732,27 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
         "--no-zygote",
         "--disable-gpu",
         "--disable-extensions",
-        "--window-size=1920,1080"
+        "--window-size=1920,1080",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-client-side-phishing-detection",
+        "--disable-default-apps",
+        "--disable-hang-monitor",
+        "--disable-popup-blocking",
+        "--disable-prompt-on-repost",
+        "--disable-sync",
+        "--disable-translate",
+        "--metrics-recording-only",
+        "--no-crash-upload",
+        "--memory-pressure-off",
+        "--disk-cache-size=1"
     ]
 )
 def run(driver: Driver, data=None):
     global STOP_REQUESTED
     seen_ids = load_seen_ids()
     is_first_baseline = INITIAL_BASELINE and (len(seen_ids) == 0)
-    max_scrape = int(os.environ.get("MAX_SCRAPE_PER_CHECK", "0"))
+    max_scrape = int(os.environ.get("MAX_SCRAPE_PER_CHECK", "10"))
     total_new_found = 0
     search_targets = get_search_targets()
 
@@ -739,7 +832,8 @@ def run(driver: Driver, data=None):
                     msg = format_listing_message(label, item, info)
                     send_telegram_notification(msg, status="success")
                     total_new_found += 1
-                    time.sleep(1.5)
+                    # Randomized human-like delay between detail page extractions to avoid burst flags
+                    time.sleep(random.uniform(2.8, 5.2))
                 except Exception as e:
                     logger.error(f"✗ Failed to extract details for {detail_url}: {e}")
                     fallback_msg = (
@@ -748,6 +842,7 @@ def run(driver: Driver, data=None):
                         f"🔗 <a href='{detail_url}'>Open listing on Willhaben</a>"
                     )
                     send_telegram_notification(fallback_msg, status="success")
+                    time.sleep(random.uniform(2.0, 4.0))
 
             # Persist seen IDs after processing this category
             save_seen_ids(seen_ids)
@@ -761,9 +856,33 @@ def run(driver: Driver, data=None):
     return {"success": True, "mode": "monitor", "new_listings_notified": total_new_found}
 
 
+def calculate_next_interval(base_interval: int) -> int:
+    """
+    Computes a smart next interval with random jitter to defeat anti-bot beaconing.
+    Optionally extends interval during late night hours (00:00 - 06:30 CET)
+    to conserve dyno resources and stay under the radar when listings are dormant.
+    """
+    now = datetime.now()
+    is_night = (0 <= now.hour < 6) or (now.hour == 6 and now.minute < 30)
+    enable_night_mode = os.environ.get("ENABLE_NIGHT_MODE", "true").lower() == "true"
+    
+    effective_base = base_interval
+    if is_night and enable_night_mode:
+        effective_base = max(base_interval * 2, 600)
+    
+    # Add random jitter (+/- 15-20%)
+    max_jitter = max(20, int(effective_base * 0.15))
+    jitter = random.randint(-max_jitter, max_jitter)
+    return max(60, effective_base + jitter)
+
+
 def terminal_countdown(seconds: int):
     """Displays an active live countdown while remaining responsive to shutdown signals."""
     global STOP_REQUESTED
+    if IS_HEROKU:
+        mins, secs = divmod(seconds, 60)
+        logger.info(f"Cycle completed. Next scrape cycle scheduled in ~{mins}m {secs:02d}s.")
+
     try:
         for remaining in range(seconds, 0, -1):
             if STOP_REQUESTED:
@@ -789,13 +908,15 @@ def terminal_countdown(seconds: int):
 # ====================================================================
 
 if __name__ == "__main__":
-    check_interval = int(os.environ.get("CHECK_INTERVAL_SECONDS", "180"))
+    base_interval = int(os.environ.get("CHECK_INTERVAL_SECONDS", "210"))
     has_telegram = bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))
     mode_str = "Telegram + Terminal Mode" if has_telegram else "Terminal-Only Fallback Mode (No Telegram credentials set)"
     has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    ai_str = f"Enabled ({gemini_model})" if has_gemini else "Disabled (No GEMINI_API_KEY set)"
+    ai_str = f"Enabled ({gemini_model} with 15 RPM guard)" if has_gemini else "Disabled (No GEMINI_API_KEY set)"
     targets = get_search_targets()
+    night_mode = os.environ.get("ENABLE_NIGHT_MODE", "true").lower() == "true"
+    storage_type = "Redis Remote Persistence" if _redis_client else f"Local File ({SEEN_FILE})"
 
     print("=" * 68)
     print(f"Willhaben Immobilien Watcher - 24/7 Active Monitoring")
@@ -803,8 +924,10 @@ if __name__ == "__main__":
     print(f"Notification Mode : {mode_str}")
     print(f"AI Summary        : {ai_str}")
     print(f"Categories Tracked: {len(targets)}")
+    print(f"Seen Storage      : {storage_type}")
     print(f"Baseline Mode     : {'Enabled' if INITIAL_BASELINE else 'Disabled'}")
-    print(f"Check Interval    : {check_interval} seconds")
+    print(f"Base Interval     : {base_interval} seconds (+/- random jitter)")
+    print(f"Night Mode        : {'Enabled (extended intervals 00:00-06:30)' if night_mode else 'Disabled'}")
     print("=" * 68)
 
     while not STOP_REQUESTED:
@@ -819,6 +942,7 @@ if __name__ == "__main__":
         if STOP_REQUESTED:
             break
 
-        terminal_countdown(check_interval)
+        next_delay = calculate_next_interval(base_interval)
+        terminal_countdown(next_delay)
 
     logger.info("Watcher process exited cleanly.")
