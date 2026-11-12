@@ -60,6 +60,29 @@ TEST_DETAIL_ON_FIRST_RUN = os.environ.get(
 ).lower() == "true"
 
 
+def get_telegram_chat_ids() -> list:
+    """
+    Looks up Telegram chat IDs sequentially:
+    TELEGRAM_CHAT_ID, TELEGRAM_CHAT_ID_2, TELEGRAM_CHAT_ID_3, ...
+    Stops looking further as soon as an empty or missing index is encountered.
+    """
+    chat_ids = []
+    first_id = os.environ.get("TELEGRAM_CHAT_ID")
+    if not first_id or not first_id.strip():
+        return []
+    chat_ids.append(first_id.strip())
+
+    idx = 2
+    while True:
+        cid = os.environ.get(f"TELEGRAM_CHAT_ID_{idx}")
+        if not cid or not cid.strip():
+            break
+        chat_ids.append(cid.strip())
+        idx += 1
+
+    return chat_ids
+
+
 def get_chrome_executable():
     """
     Locates Google Chrome binary across Windows, Mac, and Linux (including Heroku).
@@ -175,6 +198,8 @@ class TermColors:
 
 def html_to_terminal(text: str) -> str:
     """Converts Telegram HTML formatting into clean ANSI terminal text."""
+    # Convert <a href='tel:...'>label</a> -> label
+    text = re.sub(r"<a\s+href=['\"]tel:([^'\"]+)['\"][^>]*>(.*?)</a>", rf"{TermColors.CYAN}\2{TermColors.RESET}", text)
     # Convert <a href='url'>label</a> -> label: url
     text = re.sub(r"<a\s+href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>", rf"\2: {TermColors.CYAN}\1{TermColors.RESET}", text)
     # Convert <b>...</b> to ANSI Bold
@@ -216,13 +241,14 @@ def send_telegram_notification(message, status="info", max_retries=2):
     """
     Sends a notification to Telegram if configured with automatic retry;
     otherwise falls back to active terminal alert cards.
+    Delivers to all sequential chat IDs: TELEGRAM_CHAT_ID, TELEGRAM_CHAT_ID_2, ...
     """
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    chat_ids = get_telegram_chat_ids()
     thread_id = os.environ.get("TELEGRAM_MESSAGE_THREAD_ID")
     
     # Fallback to terminal monitoring if Telegram credentials aren't configured
-    if not bot_token or not chat_id:
+    if not bot_token or not chat_ids:
         print_terminal_card(message, status=status, is_fallback=True)
         return
     
@@ -239,41 +265,45 @@ def send_telegram_notification(message, status="info", max_retries=2):
     formatted_message = f"{emoji} <b>Willhaben Immo Bot</b>\n\n{message}"
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
-    payload = {
-        "chat_id": chat_id,
-        "text": formatted_message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False
-    }
-    if thread_id:
-        payload["message_thread_id"] = thread_id
+    for chat_id in chat_ids:
+        payload = {
+            "chat_id": chat_id,
+            "text": formatted_message,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False
+        }
+        if thread_id:
+            payload["message_thread_id"] = thread_id
 
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = requests.post(url, json=payload, timeout=12)
-            if response.status_code == 200:
-                logger.info("✓ Telegram notification delivered successfully.")
-                return
-            elif response.status_code == 400 and payload.get("parse_mode") == "HTML":
-                # Fallback to plain text if HTML tags fail
-                logger.warning(f"Telegram HTML parse error ({response.text}). Retrying in plain text...")
-                payload["parse_mode"] = ""
-                payload["text"] = re.sub(r"<[^>]+>", "", formatted_message)
-                continue
-            elif response.status_code == 429:
-                retry_after = int(response.json().get("parameters", {}).get("retry_after", 3))
-                logger.warning(f"Telegram rate limited. Sleeping for {retry_after}s...")
-                time.sleep(retry_after)
-                continue
-            else:
-                logger.warning(f"Telegram API warning (Attempt {attempt}/{max_retries}, Status {response.status_code}): {response.text}")
-        except Exception as e:
-            logger.warning(f"Telegram network error (Attempt {attempt}/{max_retries}): {e}")
+        delivered = False
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = requests.post(url, json=payload, timeout=12)
+                if response.status_code == 200:
+                    logger.info(f"✓ Telegram notification delivered to chat {chat_id}.")
+                    delivered = True
+                    break
+                elif response.status_code == 400 and payload.get("parse_mode") == "HTML":
+                    # Fallback to plain text if HTML tags fail
+                    logger.warning(f"Telegram HTML parse error for chat {chat_id} ({response.text}). Retrying in plain text...")
+                    payload["parse_mode"] = ""
+                    payload["text"] = re.sub(r"<[^>]+>", "", formatted_message)
+                    continue
+                elif response.status_code == 429:
+                    retry_after = int(response.json().get("parameters", {}).get("retry_after", 3))
+                    logger.warning(f"Telegram rate limited. Sleeping for {retry_after}s...")
+                    time.sleep(retry_after)
+                    continue
+                else:
+                    logger.warning(f"Telegram API warning for chat {chat_id} (Attempt {attempt}/{max_retries}, Status {response.status_code}): {response.text}")
+            except Exception as e:
+                logger.warning(f"Telegram network error for chat {chat_id} (Attempt {attempt}/{max_retries}): {e}")
 
-        if attempt < max_retries:
-            time.sleep(2)
+            if attempt < max_retries:
+                time.sleep(2)
 
-    logger.error("✗ Failed to deliver Telegram notification after all retries.")
+        if not delivered:
+            logger.error(f"✗ Failed to deliver Telegram notification to chat {chat_id} after all retries.")
 
 
 def load_seen_ids() -> set:
@@ -541,6 +571,7 @@ def extract_detail_data(driver: Driver, detail_url: str):
             contractLength: "",
             availableFrom: "",
             description: "",
+            phone: "",
             isPrivate: true,
             imageCount: 0,
             advertiser: ""
@@ -575,6 +606,29 @@ def extract_detail_data(driver: Driver, detail_url: str):
                     if (ad.organisationDetails && ad.organisationDetails.orgName) {
                         result.advertiser = ad.organisationDetails.orgName;
                         result.isPrivate = false;
+                    }
+
+                    // Phone number extraction from attributes
+                    result.phone = attrMap["CONTACT/PHONE"] || attrMap["PHONE"] || attrMap["TELEPHONE"] || attrMap["MOBILE"] || "";
+
+                    // Phone from advertContactDetails
+                    if (!result.phone && ad.advertContactDetails && Array.isArray(ad.advertContactDetails.contactDetail)) {
+                        for (const cd of ad.advertContactDetails.contactDetail) {
+                            if (cd.id === "phoneNo" && Array.isArray(cd.contactDetailField)) {
+                                for (const f of cd.contactDetailField) {
+                                    if (f.value) {
+                                        result.phone = f.value;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (result.phone) break;
+                        }
+                    }
+
+                    // Phone from organisationDetails
+                    if (!result.phone && ad.organisationDetails && ad.organisationDetails.orgPhone) {
+                        result.phone = ad.organisationDetails.orgPhone;
                     }
 
                     // Image count extraction
@@ -639,6 +693,19 @@ def extract_detail_data(driver: Driver, detail_url: str):
             if (!result.advertiser) result.advertiser = dealBox.innerText.trim().split('\\n')[0] || "Commercial";
         }
 
+        // Phone number DOM check fallback
+        if (!result.phone) {
+            const telLink = document.querySelector('a[href^="tel:"]');
+            if (telLink) {
+                result.phone = telLink.getAttribute('href').replace(/^tel:/i, '').trim();
+            } else {
+                const phoneEl = document.querySelector('[data-testid*="phone"], [data-testid*="contact-phone"]');
+                if (phoneEl) {
+                    result.phone = phoneEl.innerText.trim();
+                }
+            }
+        }
+
         // Image count DOM check fallback
         if (!result.imageCount || result.imageCount === 0) {
             const mmoImgs = document.querySelectorAll('img[src*="cache.willhaben.at/mmo/"], [data-testid*="image"], [data-testid*="gallery"] img');
@@ -686,6 +753,20 @@ def extract_detail_data(driver: Driver, detail_url: str):
         return result;
     """)
     
+    # Fallback phone search in description text if not explicitly in structured fields
+    if details and not details.get("phone"):
+        raw_desc = details.get("description", "")
+        phone_match = re.search(
+            r"(?:tel(?:efon)?\.?|mobil|handy|phone|kontakt)?[:\s]*((?:\+43|0043|0)[1-9][0-9\s\/\-\.]{6,16}[0-9])",
+            raw_desc,
+            re.IGNORECASE
+        )
+        if phone_match:
+            candidate = phone_match.group(1).strip()
+            digit_count = sum(c.isdigit() for c in candidate)
+            if 7 <= digit_count <= 16:
+                details["phone"] = candidate
+
     return details
 
 
@@ -749,8 +830,10 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
     available = html.escape(str(info.get("availableFrom", "")))
     desc = html.escape(str(info.get("description", "")))
     
-    # Seller & Image count indicators
+    # Seller, Phone & Image count indicators
     seller_label = "Private (Privatanbieter)" if info.get("isPrivate", True) else (info.get("advertiser") or "Commercial")
+    phone = html.escape(str(info.get("phone", "")).strip())
+    phone_display = f"<a href='tel:{phone}'>{phone}</a>" if phone else "Not provided"
     img_count = info.get("imageCount") or item.get("image_count") or 0
 
     short_desc = (desc[:280] + "...") if len(desc) > 280 else desc
@@ -806,6 +889,7 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
         f"💰 <b>Total Rent:</b> {price} €" if price.replace(".", "").isdigit() else f"💰 <b>Price:</b> {price}",
         f"📍 <b>Location:</b> {loc_display}" if loc_display != "N/A" else "",
         f"👤 <b>Seller:</b> {seller_label}",
+        f"📞 <b>Phone:</b> {phone_display}",
         f"📸 <b>Pictures:</b> {img_count}",
         contract_line,
         f"📐 <b>Living Area:</b> {area if 'm²' in area else f'{area} m²'}" if area != "N/A" else "",
@@ -1064,8 +1148,10 @@ def terminal_countdown(seconds: int):
 
 if __name__ == "__main__":
     base_interval = int(os.environ.get("CHECK_INTERVAL_SECONDS", "210"))
-    has_telegram = bool(os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"))
-    mode_str = "Telegram + Terminal Mode" if has_telegram else "Terminal-Only Fallback Mode (No Telegram credentials set)"
+    chat_ids = get_telegram_chat_ids()
+    has_telegram = bool(os.environ.get("TELEGRAM_BOT_TOKEN") and chat_ids)
+    recipients_str = f"{len(chat_ids)} recipient{'s' if len(chat_ids) != 1 else ''}"
+    mode_str = f"Telegram ({recipients_str}) + Terminal Mode" if has_telegram else "Terminal-Only Fallback Mode (No Telegram credentials set)"
     has_gemini = bool(os.environ.get("GEMINI_API_KEY"))
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     ai_str = f"Enabled ({gemini_model} with 15 RPM guard)" if has_gemini else "Disabled (No GEMINI_API_KEY set)"
