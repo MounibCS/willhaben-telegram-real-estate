@@ -48,6 +48,10 @@ if REDIS_URL:
         logger.warning(f"Could not connect to Redis ({e}). Falling back to local file.")
         _redis_client = None
 
+# Filtering Criteria
+MIN_PICTURES = int(os.environ.get("MIN_PICTURES", "3"))
+ONLY_PRIVATE = os.environ.get("ONLY_PRIVATE", "true").lower() == "true"
+
 # On Heroku / Dyno, default baseline to true so daily restarts don't resend all listings
 DEFAULT_BASELINE = "true" if IS_HEROKU else "false"
 INITIAL_BASELINE = os.environ.get("INITIAL_BASELINE", DEFAULT_BASELINE).lower() == "true"
@@ -331,7 +335,7 @@ def save_seen_ids(seen_ids: set):
 
 def extract_overview_links(driver: Driver):
     """
-    Extracts [{id, url, title}] from the search results page.
+    Extracts [{id, url, title, is_private, image_count, advertiser}] from the search results page.
     """
     return driver.run_js("""
         // 1. Primary: Extract from Next.js __NEXT_DATA__
@@ -343,14 +347,39 @@ def extract_overview_links(driver: Driver):
                 if (rows && Array.isArray(rows)) {
                     return rows.map(ad => {
                         let seoUrl = "";
+                        let isPrivate = false;
+                        let imageCount = 0;
+                        let advertiser = "";
+
+                        if (ad.advertiserInfo && ad.advertiserInfo.label) {
+                            advertiser = ad.advertiserInfo.label;
+                            if (advertiser.trim().toLowerCase() === "privat") {
+                                isPrivate = true;
+                            }
+                        }
+
                         if (ad.attributes && ad.attributes.attribute) {
                             for (const attr of ad.attributes.attribute) {
-                                if (attr.name === "SEO_URL") {
+                                if (attr.name === "SEO_URL" && attr.values && attr.values[0]) {
                                     seoUrl = attr.values[0];
-                                    break;
+                                } else if (attr.name === "ISPRIVATE" && attr.values && attr.values[0]) {
+                                    isPrivate = (attr.values[0] === "1");
+                                } else if (attr.name === "ALL_IMAGE_URLS" && attr.values && attr.values[0]) {
+                                    const urls = attr.values[0].split(';').map(s => s.trim()).filter(Boolean);
+                                    imageCount = Math.max(imageCount, urls.length);
+                                } else if (attr.name === "NUMBER_OF_IMAGES" && attr.values && attr.values[0]) {
+                                    const n = parseInt(attr.values[0], 10);
+                                    if (!isNaN(n)) imageCount = Math.max(imageCount, n);
+                                } else if (attr.name === "ORGNAME" && attr.values && attr.values[0]) {
+                                    advertiser = attr.values[0];
                                 }
                             }
                         }
+
+                        if (!imageCount && ad.advertImageList && Array.isArray(ad.advertImageList.advertImage)) {
+                            imageCount = ad.advertImageList.advertImage.length;
+                        }
+
                         const fullUrl = seoUrl 
                             ? (seoUrl.startsWith('http') ? seoUrl : 'https://www.willhaben.at/iad/' + seoUrl.replace(/^\\/+/, ''))
                             : 'https://www.willhaben.at/iad/object?adId=' + ad.id;
@@ -358,7 +387,10 @@ def extract_overview_links(driver: Driver):
                         return {
                             id: String(ad.id),
                             url: fullUrl,
-                            title: ad.description || "Listing " + ad.id
+                            title: ad.description || "Listing " + ad.id,
+                            is_private: isPrivate,
+                            image_count: imageCount,
+                            advertiser: advertiser
                         };
                     });
                 }
@@ -378,7 +410,10 @@ def extract_overview_links(driver: Driver):
                 results.push({
                     id: match[1],
                     url: cleanHref,
-                    title: a.innerText.trim().split('\\n')[0] || "Listing " + match[1]
+                    title: a.innerText.trim().split('\\n')[0] || "Listing " + match[1],
+                    is_private: null,
+                    image_count: null,
+                    advertiser: ""
                 });
             }
         }
@@ -505,7 +540,10 @@ def extract_detail_data(driver: Driver, detail_url: str):
             contractType: "",
             contractLength: "",
             availableFrom: "",
-            description: ""
+            description: "",
+            isPrivate: true,
+            imageCount: 0,
+            advertiser: ""
         };
 
         try {
@@ -523,6 +561,36 @@ def extract_detail_data(driver: Driver, detail_url: str):
                             attrMap[attr.name] = (attr.values && attr.values.length) ? attr.values.join(", ") : "";
                         }
                     }
+
+                    // Private / Commercial classification
+                    if (attrMap["ISPRIVATE"] !== undefined && attrMap["ISPRIVATE"] !== "") {
+                        result.isPrivate = (attrMap["ISPRIVATE"] === "1");
+                    }
+                    if (ad.advertiserInfo && ad.advertiserInfo.label) {
+                        result.advertiser = ad.advertiserInfo.label;
+                        if (ad.advertiserInfo.label.trim().toLowerCase() === "privat") {
+                            result.isPrivate = true;
+                        }
+                    }
+                    if (ad.organisationDetails && ad.organisationDetails.orgName) {
+                        result.advertiser = ad.organisationDetails.orgName;
+                        result.isPrivate = false;
+                    }
+
+                    // Image count extraction
+                    let count = 0;
+                    if (ad.advertImageList && Array.isArray(ad.advertImageList.advertImage)) {
+                        count = Math.max(count, ad.advertImageList.advertImage.length);
+                    }
+                    if (attrMap["ALL_IMAGE_URLS"]) {
+                        const urls = attrMap["ALL_IMAGE_URLS"].split(';').map(s => s.trim()).filter(Boolean);
+                        count = Math.max(count, urls.length);
+                    }
+                    if (attrMap["NUMBER_OF_IMAGES"]) {
+                        const n = parseInt(attrMap["NUMBER_OF_IMAGES"], 10);
+                        if (!isNaN(n)) count = Math.max(count, n);
+                    }
+                    result.imageCount = count;
 
                     result.price = attrMap["PRICE_FOR_DISPLAY"] || attrMap["RENT/PER_MONTH_LETTINGS"] || attrMap["PRICE"] || "N/A";
                     result.livingArea = attrMap["ESTATE_SIZE/LIVING_AREA"] || attrMap["ESTATE_SIZE"] || "N/A";
@@ -558,6 +626,23 @@ def extract_detail_data(driver: Driver, detail_url: str):
         }
         if (!result.description) {
             result.description = document.querySelector('[data-testid*="description"]')?.innerText?.trim() || "";
+        }
+
+        // Seller / Private DOM check fallback
+        const privBox = document.querySelector('[data-testid*="contact-box-private"]');
+        const dealBox = document.querySelector('[data-testid*="contact-box-dealer"]');
+        if (privBox && !dealBox) {
+            result.isPrivate = true;
+            if (!result.advertiser) result.advertiser = "Privat";
+        } else if (dealBox) {
+            result.isPrivate = false;
+            if (!result.advertiser) result.advertiser = dealBox.innerText.trim().split('\\n')[0] || "Commercial";
+        }
+
+        // Image count DOM check fallback
+        if (!result.imageCount || result.imageCount === 0) {
+            const mmoImgs = document.querySelectorAll('img[src*="cache.willhaben.at/mmo/"], [data-testid*="image"], [data-testid*="gallery"] img');
+            result.imageCount = mmoImgs.length;
         }
 
         // Location / Address from DOM (e.g. data-testid="object-location-address")
@@ -664,6 +749,10 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
     available = html.escape(str(info.get("availableFrom", "")))
     desc = html.escape(str(info.get("description", "")))
     
+    # Seller & Image count indicators
+    seller_label = "Private (Privatanbieter)" if info.get("isPrivate", True) else (info.get("advertiser") or "Commercial")
+    img_count = info.get("imageCount") or item.get("image_count") or 0
+
     short_desc = (desc[:280] + "...") if len(desc) > 280 else desc
     header_label = f"{prefix_tag}{label}" if prefix_tag else label
 
@@ -716,6 +805,8 @@ def format_listing_message(label: str, item: dict, info: dict, prefix_tag: str =
     lines.extend([
         f"💰 <b>Total Rent:</b> {price} €" if price.replace(".", "").isdigit() else f"💰 <b>Price:</b> {price}",
         f"📍 <b>Location:</b> {loc_display}" if loc_display != "N/A" else "",
+        f"👤 <b>Seller:</b> {seller_label}",
+        f"📸 <b>Pictures:</b> {img_count}",
         contract_line,
         f"📐 <b>Living Area:</b> {area if 'm²' in area else f'{area} m²'}" if area != "N/A" else "",
         f"🚪 <b>Rooms:</b> {rooms}" if rooms != "N/A" else "",
@@ -821,7 +912,12 @@ def run(driver: Driver, data=None):
                 logger.info(f"📝 Baseline mode: Indexed {len(new_items)} listings for '{label}'.")
                 test_count = int(os.environ.get("TEST_DETAIL_COUNT", "1"))
                 if TEST_DETAIL_ON_FIRST_RUN and overview_items and test_count > 0:
-                    samples = overview_items[:test_count]
+                    matching_samples = [
+                        it for it in overview_items
+                        if (not ONLY_PRIVATE or it.get("is_private") is not False)
+                        and (it.get("image_count", 0) >= MIN_PICTURES or it.get("image_count") is None)
+                    ]
+                    samples = (matching_samples or overview_items)[:test_count]
                     for sample_item in samples:
                         logger.info(f"🔍 Running baseline test extraction on listing ({sample_item['id']})...")
                         try:
@@ -843,16 +939,45 @@ def run(driver: Driver, data=None):
                 logger.info(f"Limiting scrape to {max_scrape} newest listings out of {len(items_to_process)}.")
                 items_to_process = items_to_process[-max_scrape:]
 
-            logger.info(f"🎉 {len(items_to_process)} NEW listing(s) found in '{label}'! Extracting detail pages...")
+            logger.info(f"🎉 {len(items_to_process)} NEW listing(s) found in '{label}'! Checking filter criteria...")
             
             for item in items_to_process:
                 if STOP_REQUESTED:
                     logger.info("Shutdown requested. Halting detail page extractions.")
                     break
 
+                ad_id = str(item.get("id"))
                 detail_url = item["url"]
+                is_priv = item.get("is_private")
+                img_count = item.get("image_count")
+                advertiser = item.get("advertiser", "")
+
+                # 1. Early Overview Filter: Only private listings (not a company)
+                if ONLY_PRIVATE and is_priv is False:
+                    logger.info(f"   ↳ ⏩ Skipping {ad_id}: Commercial / Company listing ('{advertiser or 'Makler/Firma'}').")
+                    continue
+
+                # 2. Early Overview Filter: Minimum pictures (>= MIN_PICTURES)
+                if img_count is not None and img_count < MIN_PICTURES:
+                    logger.info(f"   ↳ ⏩ Skipping {ad_id}: Only {img_count} picture(s) (minimum required: {MIN_PICTURES}).")
+                    continue
+
                 try:
                     info = extract_detail_data(driver, detail_url)
+
+                    # 3. Detail Check: Confirm private listing
+                    detail_is_priv = info.get("isPrivate")
+                    if ONLY_PRIVATE and detail_is_priv is False:
+                        detail_adv = info.get("advertiser") or advertiser or "Makler/Firma"
+                        logger.info(f"   ↳ ⏩ Skipping {ad_id} (detail check): Company listing ('{detail_adv}').")
+                        continue
+
+                    # 4. Detail Check: Confirm minimum pictures
+                    detail_img_count = info.get("imageCount", 0)
+                    if detail_img_count < MIN_PICTURES:
+                        logger.info(f"   ↳ ⏩ Skipping {ad_id} (detail check): Only {detail_img_count} picture(s) (minimum required: {MIN_PICTURES}).")
+                        continue
+
                     msg = format_listing_message(label, item, info)
                     send_telegram_notification(msg, status="success")
                     total_new_found += 1
@@ -860,6 +985,12 @@ def run(driver: Driver, data=None):
                     time.sleep(random.uniform(2.8, 5.2))
                 except Exception as e:
                     logger.error(f"✗ Failed to extract details for {detail_url}: {e}")
+                    # If detail extraction failed, only send fallback if it wasn't already confirmed commercial or < 3 pictures
+                    if ONLY_PRIVATE and is_priv is False:
+                        continue
+                    if img_count is not None and img_count < MIN_PICTURES:
+                        continue
+
                     fallback_msg = (
                         f"🏷 <b>{label}</b>\n"
                         f"<b>{html.escape(item.get('title', 'New Listing'))}</b>\n"
@@ -947,6 +1078,8 @@ if __name__ == "__main__":
     print(f"Environment       : {'Heroku Dyno' if IS_HEROKU else 'Local / Self-Hosted'}")
     print(f"Notification Mode : {mode_str}")
     print(f"AI Summary        : {ai_str}")
+    print(f"Seller Filter     : {'Private Only (No Companies)' if ONLY_PRIVATE else 'All Sellers'}")
+    print(f"Picture Filter    : >= {MIN_PICTURES} Pictures")
     print(f"Chrome Executable : {CHROME_PATH or 'Auto-Detect'}")
     print(f"Categories Tracked: {len(targets)}")
     print(f"Seen Storage      : {storage_type}")
